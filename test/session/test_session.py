@@ -421,7 +421,7 @@ def test_shell_loop_runs_until_the_loop_ends(session):
 
 
 def _input_line(pane):
-    return [line for line in pane_text(pane).splitlines() if line.strip()][-1]
+    return [line.rstrip() for line in pane_text(pane).splitlines() if line.strip()][-1]
 
 
 def test_shell_enter_false_is_not_probed(session):
