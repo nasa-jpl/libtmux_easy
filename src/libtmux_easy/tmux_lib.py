@@ -1802,7 +1802,10 @@ class TmuxSession(Session):
         starting = [p for p in panes if p.id in self._wrap_starting]
         deadline = time.monotonic() + _RUN_START  # or they start after we stop them
         for pane in starting:
-            self.wait_started(pane, timeout=max(0.0, deadline - time.monotonic()))
+            try:
+                self.wait_started(pane, timeout=max(0.0, deadline - time.monotonic()))
+            except Exception:
+                logger.exception(f"Waiting for {names[pane.id]} to start failed")
 
         results = {}
         pending = []
@@ -1837,7 +1840,10 @@ class TmuxSession(Session):
                 self._send_ctrl_c(pending)
             else:
                 for pane in pending:
-                    self._signal_pane_processes(pane, getattr(signal, sig))
+                    try:
+                        self._signal_pane_processes(pane, getattr(signal, sig))
+                    except Exception:
+                        logger.exception(f"{sig} to {names[pane.id]} failed")
             end = time.monotonic() + timeout
             while True:
                 with self._pane_snapshot():
@@ -1855,21 +1861,38 @@ class TmuxSession(Session):
             )
             results[pane.id] = False
         # After the waits: a shell pane's status is a probe typed into it.
-        self._capture_exit_statuses([p for p in panes if results[p.id]])
+        try:
+            self._capture_exit_statuses([p for p in panes if results[p.id]])
+        except Exception:
+            logger.exception("Capturing exit statuses failed")
         return results
 
     def _send_ctrl_c(self, panes):
         """SIGINT to each pane: its lte-run if it has one, else a typed Ctrl-C.
         The typed ones go to tmux in one call."""
-        keys = [p for p in panes if not self._wrap_signal(p, signal.SIGINT)]
+        keys = []
+        for pane in panes:
+            try:
+                if not self._wrap_signal(pane, signal.SIGINT):
+                    keys.append(pane)
+            except Exception:
+                logger.exception(f"SIGINT to {pane.id} failed")
         if not keys:
             return
         args = []
         for pane in keys:
             args += [";"] * bool(args) + ["send-keys", "-t", pane.id, "C-c"]
-        if keys[0].server.cmd(*args).stderr:  # one pane gone aborts the rest of the batch
+        try:
+            failed = bool(keys[0].server.cmd(*args).stderr)  # one gone pane aborts the batch
+        except Exception:
+            logger.exception("Batched Ctrl-C failed")
+            failed = True
+        if failed:
             for pane in keys:
-                _pane_cmd(pane, "send-keys", "C-c")
+                try:
+                    _pane_cmd(pane, "send-keys", "C-c")
+                except Exception:
+                    logger.exception(f"Ctrl-C to {pane.id} failed")
 
     def _signal_pane_processes(self, pane, sig):
         """Send SIGTERM or SIGKILL to everything the pane runs.
@@ -2322,7 +2345,11 @@ class TmuxSession(Session):
         for pane in panes:
             results[self._name_for_pane_id(pane.id) or pane.id] = by_id[pane.id]
         for name, stopped in results.items():
-            status = self.exit_status(name) if stopped else "still running"
+            try:
+                status = self.exit_status(name) if stopped else "still running"
+            except Exception:
+                logger.exception(f"stop_all: exit status of {name} failed")
+                continue
             logger.info(f"stop_all: {name}: {status}")
         return results
 

@@ -3,6 +3,7 @@ mode; stopping (stop_pane, stop_all) and the stopped state."""
 
 import json
 import os
+import signal
 import time
 
 import pytest
@@ -553,6 +554,27 @@ class TestStopping:
         results = session.stop_all(sigint_timeout=3.0)
         assert results == {f"main:w{i}": True for i in range(4)}
         assert not any(session.is_running(p) for p in panes)
+
+    def test_stop_all_survives_a_failing_signal(self, session, monkeypatch):
+        """SIGTERM raising for one pane doesn't stop the others; the pane
+        stays pending and SIGKILL still ends it."""
+        no_int = "bash -c 'trap \"\" INT; while true; do sleep 0.2; done'"
+        bad = session.new_pane("bad", no_int, mode=PANE_MODE_WRAP)
+        good = [session.new_pane(f"g{i}", no_int, mode=PANE_MODE_WRAP) for i in range(3)]
+        time.sleep(0.5)
+        real = session._signal_pane_processes
+
+        def flaky(pane, sig):
+            if pane.id == bad.id and sig == signal.SIGTERM:
+                raise RuntimeError("boom")
+            return real(pane, sig)
+
+        monkeypatch.setattr(session, "_signal_pane_processes", flaky)
+        results = session.stop_all(sigint_timeout=0.5, sigterm_timeout=1.0, sigkill_timeout=3.0)
+
+        assert results == {f"main:{n}": True for n in ("bad", "g0", "g1", "g2")}
+        assert {session.pane_status(p).stopped for p in good} == {"SIGTERM"}
+        assert session.pane_status(bad).stopped == "SIGKILL"
 
     def test_stopped_vs_ended_on_its_own(self, session):
         """Same exit status, only one asked to stop; a rerun clears it."""
