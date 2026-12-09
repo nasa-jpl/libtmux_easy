@@ -309,9 +309,10 @@ def _pane_cmd(pane: Pane, cmd: str, *args):
 
 def _type(pane: Pane, text: str, enter: bool = True):
     """Pane.send_keys(), but always into 'pane' (see _pane_cmd)."""
-    _pane_cmd(pane, "send-keys", text)
     if enter:
-        _pane_cmd(pane, "send-keys", "Enter")
+        _pane_cmd(pane, "send-keys", text, ";", "send-keys", "-t", pane.id, "Enter")
+    else:
+        _pane_cmd(pane, "send-keys", text)
 
 
 def _set_pane_title(pane: Pane, pane_name: str):
@@ -559,6 +560,7 @@ class TmuxSession(Session):
         self.unnamed_window = True
         self._initial_window = window.id  # the one new_window() reuses
         self.unnamed_pane = {self.current_window.id: True}
+        self._placeholder = {}  # window.id -> its placeholder pane id
 
         self.pane_names = {}  # Mapping of pane_name -> Pane object
         self.commands = {}
@@ -660,6 +662,7 @@ class TmuxSession(Session):
             # Update current_window to the renamed window
             self.current_window = window
             self.current_pane = window.panes[0]
+            self._placeholder[window.id] = self.current_pane.id
         else:
             if name in [w.name for w in self.windows]:
                 raise ValueError(f"Window name {name} already exists.")
@@ -670,6 +673,7 @@ class TmuxSession(Session):
 
             self.current_window = window
             self.current_pane = window.panes[0]
+            self._placeholder[window.id] = self.current_pane.id
             self.unnamed_pane[self.current_window.id] = True
 
         if env:
@@ -840,7 +844,7 @@ class TmuxSession(Session):
         argv = [bash, "--rcfile", _RC_FILE, "-i", "-s", "--", self.rc or ""]
         return shlex.join(argv + (["history"] if self.history else []))
 
-    def _claim_pane(self, name, env=None, shell=None, **split_kwargs):
+    def _claim_pane(self, name, env=None, shell=None, mode=None, **split_kwargs):
         """Split the pane 'name' off the current window, running 'shell' (an
         exec pane's command) or an interactive shell. Returns (pane, env):
         'env' is the exact environment it starts with
@@ -853,18 +857,23 @@ class TmuxSession(Session):
         full_name = self._full_pane_name(window, name)
         if full_name in self.pane_names:
             raise ValueError(f"Pane name {name} already exists in window {window.name}.")
-        placeholder = window.panes[0].id if self.unnamed_pane.get(window.id) else None
-        if placeholder:
+        placeholder = None
+        if self.unnamed_pane.get(window.id):
+            placeholder = self._placeholder.get(window.id) or window.panes[0].id
             split_kwargs.setdefault("target", placeholder)
         split_kwargs["shell"] = shell if shell is not None else self._shell_command()
-        if capture:
-            self._arm_pipe(capture)
-        try:
-            pane = self.split_window(window, name, env=env, **split_kwargs)
-        finally:
-            if capture:
-                self._disarm_pipe()
+        pipe = self._pipe_script(capture) if capture else ("", "")
+        options = {PANE_NAME_OPTION: name}
+        if mode is not None:
+            options[PANE_MODE_OPTION] = mode
+        pane = self.split_window(
+            window, name, env=env, _pipe=pipe, _options=options, **split_kwargs
+        )
         if placeholder:
+            self._placeholder.pop(window.id, None)
+            snap = getattr(self._snapshot, "panes", None)
+            if snap is not None:
+                snap.pop(placeholder, None)
             # A capture of the session or window piped it too: an empty file.
             path = self._pipe_info(placeholder)[2]
             self._tmux_run("kill-pane", "-t", placeholder)
@@ -994,6 +1003,18 @@ class TmuxSession(Session):
         # exec pane's command starts with it), then watched from byte 0.
         self._pending_output = on_output
         self._pending_capture = pane_capture
+        # One listing for every membership check below (and the ids known from
+        # the split are added to it): see _pane_snapshot().
+        with self._pane_snapshot():
+            return self._new_pane(
+                name, cmd, enter, mode, on_exit, target_pid_timeout, env, wait_start,
+                restart, restart_delay, before, pane_kwargs,
+            )
+
+    def _new_pane(
+        self, name, cmd, enter, mode, on_exit, target_pid_timeout, env, wait_start,
+        restart, restart_delay, before, pane_kwargs,
+    ):
         try:
             if mode == PANE_MODE_EXEC:
                 pane = self._new_exec_pane(name, cmd, before, env, **pane_kwargs)
@@ -1005,22 +1026,9 @@ class TmuxSession(Session):
             self._pending_output = self._pending_capture = None
 
         self.pane_modes[pane.id] = mode
-        # For a process that adopts the session later (see testing.py).
-        _pane_cmd(
-            pane,
-            "set-option",
-            "-p",
-            PANE_NAME_OPTION,
-            name,
-            ";",
-            "set-option",
-            "-t",
-            pane.id,
-            "-p",
-            PANE_MODE_OPTION,
-            mode,
-        )
-        self.commands[self.get_pane_name(pane)] = [cmd]
+        # PANE_NAME_OPTION/PANE_MODE_OPTION (for a process that adopting the
+        # session later, see testing.py) were set with the split.
+        self.commands[self._full_pane_name(self.current_window, name)] = [cmd]
         self.current_pane = pane
 
         if pane.id in self._wrap_starting:
@@ -1097,7 +1105,7 @@ class TmuxSession(Session):
         **pane_kwargs,
     ):
         """Shell and wrap mode: type 'cmd' into the pane's shell."""
-        pane, env = self._claim_pane(name, env, **pane_kwargs)
+        pane, env = self._claim_pane(name, env, mode=mode, **pane_kwargs)
         if _cmd_capture is not None:
             self._cmd_capture[pane.id] = _cmd_capture
         if _restart is not None:
@@ -1179,7 +1187,7 @@ class TmuxSession(Session):
         before = self._tmux_run("show-options", "-wqv", "-t", window, "remain-on-exit")
         self._tmux_run("set-option", "-wq", "-t", window, "remain-on-exit", "on")
         try:
-            pane, env = self._claim_pane(name, env, shell=shell_command, **pane_kwargs)
+            pane, env = self._claim_pane(name, env, shell=shell_command, mode=PANE_MODE_EXEC, **pane_kwargs)
         finally:
             if before:
                 self._tmux_run("set-option", "-wq", "-t", window, "remain-on-exit", before[0])
@@ -1228,6 +1236,8 @@ class TmuxSession(Session):
         size=None,
         start_directory=None,
         attach=False,
+        _pipe=("", ""),
+        _options=None,
     ) -> Pane:
         """Add a pane to 'window', titled 'pane_name'; see _spawn().
 
@@ -1243,7 +1253,12 @@ class TmuxSession(Session):
         :raises ValueError: no such 'target' in the session
         :raises libtmux.exc.LibTmuxException: tmux couldn't split
         """
-        target = self.resolve_target_pane(target).id if target else window.panes[-1].id
+        if not target:
+            snap = getattr(self._snapshot, "panes", None)
+            ours = [i for i, p in snap.items() if p.window_id == window.id] if snap else []
+            target = ours[-1] if ours else window.panes[-1].id
+        elif target not in self._placeholder.values():  # ours: known to exist
+            target = self.resolve_target_pane(target).id
         args = ["split-window", "-P", "-F", "#{pane_id}", "-t", target, "-v" if vertical else "-h"]
         if not attach:
             args.append("-d")
@@ -1263,9 +1278,27 @@ class TmuxSession(Session):
                 f"select-layout -t {window.id} tiled\n{command}\n"
                 f"select-layout -t {window.id} {_tmux_word(layout)}"
             )
+        pre, post = _pipe
+        if pre:
+            command = f"{pre}\n{command}"
+        if post:
+            command += f"\n{post}"
         out = self._spawn(env, command)
         pane = Pane.from_pane_id(server=self.server, pane_id=out[-1].strip())
-        self.set_pane_title(pane, pane_name)
+        if _options is None:
+            self.set_pane_title(pane, pane_name)
+        else:
+            # Title and pane options in one call; the name is set locally.
+            args = ["select-pane", "-T", pane_name]
+            for key, value in _options.items():
+                args += [";", "set-option", "-p", "-t", pane.id, key, value]
+            proc = _pane_cmd(pane, *args)
+            if proc.stderr:
+                raise exc.LibTmuxException(f"Command: {proc.cmd} returned error: {proc.stderr}")
+            self.pane_names[f"{window.name}:{pane_name}"] = pane
+        snap = getattr(self._snapshot, "panes", None)
+        if snap is not None:
+            snap[pane.id] = pane
         return pane
 
     def send_keys(
@@ -2441,34 +2474,26 @@ class TmuxSession(Session):
                 self._tmux_run("set-hook", "-t", self.id, hook, _PIPE_HOOK)
             self._capture_hooked = True
 
-    def _arm_pipe(self, path):
-        """The next pane made in the session is piped to 'path', by the hook."""
+    def _pipe_script(self, path):
+        """(before, after): tmux command lines to wrap a split in, so the
+        split's hook pipes the new pane to 'path' , and the
+        one-shot request is cleared whether or not the hook used it."""
         self._ensure_capture_hooks()
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        self._tmux_run(
-            "set",
-            "-t",
-            self.id,
-            "@lte_pipe_next",
-            path,
-            ";",
-            "set",
-            "-t",
-            self.id,
-            "@lte_pipe_next_cmd",
-            _cat_to(path),
-            ";",
-            "set",
-            "-t",
-            self.id,
-            "@lte_pipe_next_from",
-            str(file_size(path)),
+        word, target = _tmux_word, f"-t {self.id}"
+        before = "\n".join(
+            f"set {target} {name} {word(value)}"
+            for name, value in (
+                ("@lte_pipe_next", path),
+                ("@lte_pipe_next_cmd", _cat_to(path)),
+                ("@lte_pipe_next_from", str(file_size(path))),
+            )
         )
-
-    def _disarm_pipe(self):
-        """Clear the one-shot pipe request a split's hook would have used."""
-        for opt in ("@lte_pipe_next", "@lte_pipe_next_cmd", "@lte_pipe_next_from"):
-            self._tmux_run("set", "-q", "-u", "-t", self.id, opt)
+        after = "\n".join(
+            f"set -q -u {target} {name}"
+            for name in ("@lte_pipe_next", "@lte_pipe_next_cmd", "@lte_pipe_next_from")
+        )
+        return before, after
 
     def _pipe(self, pane, path, quiet=False) -> bool:
         """Pipe the pane's output to 'path' (appended), replacing a capture
@@ -3617,9 +3642,12 @@ class TmuxSession(Session):
         displayed title gets the '[...]' suffix. No-op if title_status=False."""
         if not self.title_status:
             return
-        with self._pane_snapshot():
-            name = self.get_pane_name(pane)
-            status = self._build_pane_status(pane.id, pane)
+        try:
+            with self._pane_snapshot():
+                name = self.get_pane_name(pane)
+                status = self._build_pane_status(pane.id, pane)
+        except exc.LibTmuxException:  # the session is gone
+            return
         base = name.split(":")[-1] if name else pane.id
         if status.stopped:  # the full str() is too long for a border
             suffix = "stopped" if status.stopped == "SIGINT" else f"stopped, {status.stopped}"
