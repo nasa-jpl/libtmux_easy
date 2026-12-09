@@ -1696,8 +1696,9 @@ class TmuxSession(Session):
             for pane_id, status in self._probe_shell_statuses(probe).items():
                 if status.known:
                     self._exit_status[pane_id] = status
-        for pane in panes:
-            self.exit_status(pane)  # the rest, and a re-check of what is cached
+        with self._pane_snapshot():
+            for pane in panes:
+                self.exit_status(pane)  # the rest, and a re-check of what is cached
 
     def wait_for_pane_idle(
         self,
@@ -1796,7 +1797,8 @@ class TmuxSession(Session):
 
         :return: {pane id: ended up idle}
         """
-        names = {p.id: self.get_pane_name(p) or p.id for p in panes}
+        with self._pane_snapshot():
+            names = {p.id: self.get_pane_name(p) or p.id for p in panes}
         starting = [p for p in panes if p.id in self._wrap_starting]
         deadline = time.monotonic() + _RUN_START  # or they start after we stop them
         for pane in starting:
