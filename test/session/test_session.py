@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from helpers import pane_text, title, wait_until
+from helpers import fmt, pane_text, title, wait_until
 from libtmux_easy import PANE_MODE_EXEC, PANE_MODE_WRAP, TmuxSession, session_exists
 from libtmux_easy import lte_dash
 from libtmux_easy.tmuxcmd import tmux
@@ -210,6 +210,31 @@ class TestWindowsAndPanes:
         for i in range(4, 8):
             session.new_pane(f"p{i}", "sleep 30", target_pid_timeout=0.1)
         assert len(session.get_window("many").panes) == 8
+
+    def test_failed_split_clears_the_pipe_request(self, session, tmp_path):
+        """The one-shot '@lte_pipe_next*' request is cleared by the split's
+        own tmux script: also when the split fails, or the next pane made
+        would be piped to the failed one's file."""
+        session.new_window("w", layout=None)  # 'tiled' would make room
+        a = session.new_pane("a", "sleep 30")
+        session.new_pane("tiny", "sleep 30", size=1)  # no room to split it
+        failed = tmp_path / "failed.log"
+        with pytest.raises(Exception, match="no space for new pane"):
+            session.new_pane("x", "echo x; sleep 30", target="w:tiny", pane_capture=str(failed))
+        for opt in ("@lte_pipe_next", "@lte_pipe_next_cmd", "@lte_pipe_next_from"):
+            assert tmux("show-options", "-qv", "-t", session.id, opt) == []
+        own = tmp_path / "own.log"
+        session.new_pane("b", "echo own-b; sleep 30", target=a, pane_capture=str(own))
+        c = session.new_pane("c", "echo plain-c; sleep 30", target=a)
+        hand = session.server.cmd(
+            "split-window", "-d", "-t", a.id, "-P", "-F", "#{pane_id}", "echo hand; sleep 30"
+        ).stdout[0]
+        assert wait_until(lambda: own.exists() and "own-b" in own.read_text())
+        assert wait_until(lambda: "plain-c" in pane_text(c))
+        assert wait_until(lambda: "hand" in pane_text(session.get_pane(hand)))
+        assert not failed.exists() or not failed.read_text()
+        assert "plain-c" not in own.read_text() and "hand" not in own.read_text()
+        assert [fmt(session, p, "#{pane_pipe}") for p in (c.id, hand)] == ["0", "0"]
 
     def test_title_shows_status(self, session):
         """Titles look like 'p [running]'. A shell-split tmux command string
