@@ -1006,53 +1006,45 @@ class TmuxSession(Session):
         # One listing for every membership check below (and the ids known from
         # the split are added to it): see _pane_snapshot().
         with self._pane_snapshot():
-            return self._new_pane(
-                name, cmd, enter, mode, on_exit, target_pid_timeout, env, wait_start,
-                restart, restart_delay, before, pane_kwargs,
-            )
+            try:
+                if mode == PANE_MODE_EXEC:
+                    pane = self._new_exec_pane(name, cmd, before, env, **pane_kwargs)
+                else:
+                    pane = self._new_shell_pane(
+                        name, cmd, before, enter, mode, env, wait_start=wait_start, **pane_kwargs
+                    )
+            finally:
+                self._pending_output = self._pending_capture = None
 
-    def _new_pane(
-        self, name, cmd, enter, mode, on_exit, target_pid_timeout, env, wait_start,
-        restart, restart_delay, before, pane_kwargs,
-    ):
-        try:
-            if mode == PANE_MODE_EXEC:
-                pane = self._new_exec_pane(name, cmd, before, env, **pane_kwargs)
+            self.pane_modes[pane.id] = mode
+            # PANE_NAME_OPTION/PANE_MODE_OPTION (for a process that adopts the
+            # session later, see testing.py) were set with the split.
+            self.commands[self._full_pane_name(self.current_window, name)] = [cmd]
+            self.current_pane = pane
+
+            if pane.id in self._wrap_starting:
+                pass  # set by 'started' (see _new_shell_pane())
+            elif pane.id in self._exit_status:
+                self.pane_targets[pane.id] = ()  # its setup failed: nothing ran
+            elif mode == PANE_MODE_WRAP and not enter:
+                # Nothing runs until someone presses Enter; 'started' tracks it then.
+                # Until then the pane must not be probed for '$?': the probe's own
+                # Enter would submit the half-typed line.
+                self._wrap_pending.add(pane.id)
+                self.pane_targets[pane.id] = ()
+            elif not enter:
+                # Shell mode: the same, until send_keys() submits it (_submitted()).
+                self._unsubmitted.add(pane.id)
+                self.pane_targets[pane.id] = ()
             else:
-                pane = self._new_shell_pane(
-                    name, cmd, before, enter, mode, env, wait_start=wait_start, **pane_kwargs
+                self.pane_targets[pane.id] = self._capture_target_pids(
+                    pane, mode, target_pid_timeout
                 )
-        finally:
-            self._pending_output = self._pending_capture = None
-
-        self.pane_modes[pane.id] = mode
-        # PANE_NAME_OPTION/PANE_MODE_OPTION (for a process that adopting the
-        # session later, see testing.py) were set with the split.
-        self.commands[self._full_pane_name(self.current_window, name)] = [cmd]
-        self.current_pane = pane
-
-        if pane.id in self._wrap_starting:
-            pass  # set by 'started' (see _new_shell_pane())
-        elif pane.id in self._exit_status:
-            self.pane_targets[pane.id] = ()  # its setup failed: nothing ran
-        elif mode == PANE_MODE_WRAP and not enter:
-            # Nothing runs until someone presses Enter; 'started' tracks it then.
-            # Until then the pane must not be probed for '$?': the probe's own
-            # Enter would submit the half-typed line.
-            self._wrap_pending.add(pane.id)
-            self.pane_targets[pane.id] = ()
-        elif not enter:
-            # Shell mode: the same, until send_keys() submits it (_submitted()).
-            self._unsubmitted.add(pane.id)
-            self.pane_targets[pane.id] = ()
-        else:
-            self.pane_targets[pane.id] = self._capture_target_pids(pane, mode, target_pid_timeout)
-        with self._pane_snapshot():
             self._refresh_pane_title(pane)
             if self.title_status or self.status_file is not None or on_exit is not None:
                 self.watch_pane(pane, on_exit)
             self._write_status_file()
-        return pane
+            return pane
 
     def _capture_target_pids(self, pane, mode, timeout):
         """Record the process(es) the pane's command actually started.
