@@ -484,6 +484,76 @@ class TestStopping:
         assert session.pane_status(stubborn).state == "stopped"
         assert session.pane_status(done).state == "ok"
 
+    @pytest.mark.parametrize("mode", [PANE_MODE_WRAP, "shell", PANE_MODE_EXEC])
+    def test_stop_all_takes_one_exit_time(self, session, mode):
+        """Many panes, each needing ~1.5 s to exit after SIGINT: the whole
+        stop takes about that, not that times the panes."""
+        cmd = "bash -c 'trap \"sleep 1.5; exit 0\" INT; while true; do sleep 0.2; done'"
+        kwargs = {} if mode == "shell" else {"mode": mode}
+        panes = [session.new_pane(f"p{i}", cmd, **kwargs) for i in range(12)]
+        time.sleep(0.5)
+
+        start = time.monotonic()
+        results = session.stop_all()
+        took = time.monotonic() - start
+
+        assert took >= 1.4
+        assert took < 6.0  # serial would be 18 s
+        assert results == {f"main:p{i}": True for i in range(12)}
+        assert {session.pane_status(p).stopped for p in panes} == {"SIGINT"}
+        assert not any(session.is_running(p) for p in panes)
+
+    def test_stop_all_escalates_together(self, session):
+        """Panes ignoring SIGINT, and one ignoring SIGTERM too, escalate on
+        shared deadlines: SIGTERM for all survivors at once, then SIGKILL."""
+        no_int = "bash -c 'trap \"\" INT; while true; do sleep 0.2; done'"
+        no_term = "bash -c 'trap \"\" INT TERM; while true; do sleep 0.2; done'"
+        quick = session.new_pane("quick", "sleep 60", mode=PANE_MODE_WRAP)
+        termed = [session.new_pane(f"t{i}", no_int, mode=PANE_MODE_WRAP) for i in range(4)]
+        killed = [session.new_pane(f"k{i}", no_term, mode=PANE_MODE_WRAP) for i in range(4)]
+        time.sleep(0.5)
+
+        start = time.monotonic()
+        results = session.stop_all(sigint_timeout=1.0, sigterm_timeout=1.0, sigkill_timeout=3.0)
+        took = time.monotonic() - start
+
+        assert 2.0 <= took < 8.0  # serial: 4 * 1 s + 4 * 2 s
+        assert all(results.values()) and len(results) == 9
+        assert session.pane_status(quick).stopped == "SIGINT"
+        assert {session.pane_status(p).stopped for p in termed} == {"SIGTERM"}
+        assert {session.pane_status(p).stopped for p in killed} == {"SIGKILL"}
+        assert all(session.exit_status(p).signal == 9 for p in killed)
+
+    def test_stop_all_nothing_running(self, session):
+        """Panes already ended are left alone; no panes is an empty result."""
+        assert session.stop_all() == {}
+        done = session.new_pane("done", "true", mode=PANE_MODE_WRAP)
+        session.wait_for_exit(done, timeout=5.0)
+        assert session.stop_all() == {}
+        assert session.pane_status(done).stopped is None
+
+    def test_stop_all_honours_stop_kwargs(self, session):
+        """Short timeouts and a fast poll cut a stubborn pane's stop short."""
+        stubborn = "bash -c 'trap \"\" INT TERM; while true; do sleep 0.2; done'"
+        session.new_pane("s", stubborn, mode=PANE_MODE_WRAP)
+        time.sleep(0.5)
+        start = time.monotonic()
+        results = session.stop_all(
+            sigint_timeout=0.3, sigterm_timeout=0.3, sigkill_timeout=3.0, poll_interval=0.05
+        )
+        assert time.monotonic() - start < 3.0
+        assert results == {"main:s": True}  # SIGKILL cannot be trapped
+
+    def test_stop_all_waits_for_starting_panes(self, session):
+        """wait_start=False panes are waited for, then stopped."""
+        panes = [
+            session.new_pane(f"w{i}", "sleep 60", mode=PANE_MODE_WRAP, wait_start=False)
+            for i in range(4)
+        ]
+        results = session.stop_all(sigint_timeout=3.0)
+        assert results == {f"main:w{i}": True for i in range(4)}
+        assert not any(session.is_running(p) for p in panes)
+
     def test_stopped_vs_ended_on_its_own(self, session):
         """Same exit status, only one asked to stop; a rerun clears it."""
         stopped = session.new_pane("s", "sleep 60", mode=PANE_MODE_WRAP)

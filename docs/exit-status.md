@@ -84,7 +84,7 @@ stopping at the first that works:
 | SIGTERM, SIGKILL | the shell's descendants (the shell must survive) | descendants plus the pane process | `lte-run` signals the target group; else the recorded targets, never the wrapper |
 
 Escalating past SIGINT means no graceful cleanup: `PaneStatus.stopped` records
-the last signal sent. `stop_all()` stops every running pane in parallel.
+the last signal sent. `stop_all()` stops every running pane at once: SIGINT to all, then SIGTERM and SIGKILL to the survivors together.
 `respawn_pane()` reruns in place, in any mode. Closing a whole session, and
 which stop to use when: [session-close.md](session-close.md).
 

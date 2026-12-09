@@ -38,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -1639,24 +1640,64 @@ class TmuxSession(Session):
         marker line and defeat the match. The regex is anchored to the start of a
         line so the echoed command line itself (which sits after a prompt) is not
         mistaken for the result."""
-        self._type(pane, f"echo {_EXIT_MARKER}:$?:", enter=True)
+        return self._probe_shell_statuses([pane], timeout, poll_interval)[pane.id]
+
+    def _probe_shell_statuses(self, panes, timeout=2.0, poll_interval=0.1):
+        """_probe_shell_status() for several panes: all typed first, then
+        read together under one deadline.
+
+        :return: {pane id: ExitStatus}, unknown for those that did not answer
+        """
+        for pane in panes:
+            self._type(pane, f"echo {_EXIT_MARKER}:$?:", enter=True)
+        found = {}
         deadline = time.time() + timeout
-        while time.time() < deadline:
+        while len(found) < len(panes) and time.time() < deadline:
             time.sleep(poll_interval)
-            text = "\n".join(_pane_cmd(pane, "capture-pane", "-p", "-J").stdout)
-            hits = _EXIT_RE.findall(text)
-            if hits:
-                raw = int(hits[-1])
-                # Shells report a signal death as 128+N. This cannot be told apart
-                # from a genuine 'exit 130', hence inferred=True.
-                if raw > 128:
-                    return ExitStatus(signal=raw - 128, inferred=True)
-                return ExitStatus(code=raw)
-        logger.warning(
-            f"Could not read '$?' from pane {self.get_pane_name(pane) or pane.id} "
-            f"within {timeout}s."
-        )
-        return ExitStatus()
+            for pane in panes:
+                if pane.id in found:
+                    continue
+                text = "\n".join(_pane_cmd(pane, "capture-pane", "-p", "-J").stdout)
+                hits = _EXIT_RE.findall(text)
+                if hits:
+                    raw = int(hits[-1])
+                    # Shells report a signal death as 128+N. This cannot be told apart
+                    # from a genuine 'exit 130', hence inferred=True.
+                    found[pane.id] = (
+                        ExitStatus(signal=raw - 128, inferred=True)
+                        if raw > 128
+                        else ExitStatus(code=raw)
+                    )
+        for pane in panes:
+            if pane.id not in found:
+                logger.warning(
+                    f"Could not read '$?' from pane {self.get_pane_name(pane) or pane.id} "
+                    f"within {timeout}s."
+                )
+                found[pane.id] = ExitStatus()
+        return found
+
+    def _capture_exit_statuses(self, panes):
+        """exit_status() for many panes just stopped; the shell panes that
+        need a '$?' probe are probed together, not one after the other."""
+        with self._status_lock:
+            cand = [
+                p
+                for p in panes
+                if p.id not in self._exit_status
+                and self._pane_mode(p) == PANE_MODE_SHELL
+                and not self.is_running(p)
+                and p.id not in self._unsubmitted
+            ]
+            # Each settle is a wait on /proc, no tmux: overlap them.
+            with ThreadPoolExecutor(max_workers=max(1, min(32, len(cand)))) as pool:
+                busy = list(pool.map(lambda p: self._shell_busy(p, _SHELL_SETTLE), cand))
+            probe = [p for p, b in zip(cand, busy) if not b]
+            for pane_id, status in self._probe_shell_statuses(probe).items():
+                if status.known:
+                    self._exit_status[pane_id] = status
+        for pane in panes:
+            self.exit_status(pane)  # the rest, and a re-check of what is cached
 
     def wait_for_pane_idle(
         self,
@@ -1735,13 +1776,40 @@ class TmuxSession(Session):
         :raises ValueError: no such pane
         """
         pane = self.resolve_target_pane(target_pane)
-        pane_name = self.get_pane_name(pane) or pane.id
-        if pane.id in self._wrap_starting:
-            self.wait_started(pane, timeout=_RUN_START)  # or it starts after we stop it
+        return self._stop_panes(
+            [pane], sigint_timeout, sigterm_timeout, sigkill_timeout, poll_interval
+        )[pane.id]
 
-        if not self.is_running(pane):
-            self.exit_status(pane)
-            return True
+    def _stop_panes(
+        self,
+        panes: List[Pane],
+        sigint_timeout: float = 5.0,
+        sigterm_timeout: float = 5.0,
+        sigkill_timeout: float = 2.0,
+        poll_interval: float = 0.2,
+    ) -> Dict[str, bool]:
+        """stop_pane() for many panes at once: signal all, wait once for all
+        under one deadline, then escalate only the survivors together.
+
+        Each wait costs one pane listing per poll, not several tmux calls per
+        pane, so the time is the slowest pane's, however many there are.
+
+        :return: {pane id: ended up idle}
+        """
+        names = {p.id: self.get_pane_name(p) or p.id for p in panes}
+        starting = [p for p in panes if p.id in self._wrap_starting]
+        deadline = time.monotonic() + _RUN_START  # or they start after we stop them
+        for pane in starting:
+            self.wait_started(pane, timeout=max(0.0, deadline - time.monotonic()))
+
+        results = {}
+        pending = []
+        with self._pane_snapshot():
+            for pane in panes:
+                if self.is_running(pane):
+                    pending.append(pane)
+                else:
+                    results[pane.id] = True
 
         # SIGINT goes to the pane's foreground process group, like a Ctrl-C
         # typed there (a wrap pane's lte-run delivers it to the same group),
@@ -1753,22 +1821,53 @@ class TmuxSession(Session):
             ("SIGKILL", sigkill_timeout),
         )
         for i, (sig, timeout) in enumerate(steps):
+            if not pending:
+                break
             if i:
-                logger.warning(
-                    f"Pane {pane_name} still running after {steps[i - 1][0]} "
-                    f"({steps[i - 1][1]}s). Escalating to {sig}."
-                )
-            self._stopped_by[pane.id] = sig
+                for pane in pending:
+                    logger.warning(
+                        f"Pane {names[pane.id]} still running after {steps[i - 1][0]} "
+                        f"({steps[i - 1][1]}s). Escalating to {sig}."
+                    )
+            for pane in pending:
+                self._stopped_by[pane.id] = sig
             if sig == "SIGINT":
-                if not self._wrap_signal(pane, signal.SIGINT):
-                    _pane_cmd(pane, "send-keys", "C-c")
+                self._send_ctrl_c(pending)
             else:
-                self._signal_pane_processes(pane, getattr(signal, sig))
-            if self.wait_for_pane_idle(pane, timeout=timeout, poll_interval=poll_interval):
-                self.exit_status(pane)
-                return True
-        logger.warning(f"Pane {pane_name} still running after SIGKILL ({sigkill_timeout}s).")
-        return False
+                for pane in pending:
+                    self._signal_pane_processes(pane, getattr(signal, sig))
+            end = time.monotonic() + timeout
+            while True:
+                with self._pane_snapshot():
+                    idle = [p for p in pending if not self.is_running(p)]
+                for pane in idle:
+                    pending.remove(pane)
+                    results[pane.id] = True
+                left = end - time.monotonic()
+                if not pending or left <= 0:
+                    break
+                time.sleep(min(poll_interval, left))
+        for pane in pending:
+            logger.warning(
+                f"Pane {names[pane.id]} still running after SIGKILL ({sigkill_timeout}s)."
+            )
+            results[pane.id] = False
+        # After the waits: a shell pane's status is a probe typed into it.
+        self._capture_exit_statuses([p for p in panes if results[p.id]])
+        return results
+
+    def _send_ctrl_c(self, panes):
+        """SIGINT to each pane: its lte-run if it has one, else a typed Ctrl-C.
+        The typed ones go to tmux in one call."""
+        keys = [p for p in panes if not self._wrap_signal(p, signal.SIGINT)]
+        if not keys:
+            return
+        args = []
+        for pane in keys:
+            args += [";"] * bool(args) + ["send-keys", "-t", pane.id, "C-c"]
+        if keys[0].server.cmd(*args).stderr:  # one pane gone aborts the rest of the batch
+            for pane in keys:
+                _pane_cmd(pane, "send-keys", "C-c")
 
     def _signal_pane_processes(self, pane, sig):
         """Send SIGTERM or SIGKILL to everything the pane runs.
@@ -2000,28 +2099,33 @@ class TmuxSession(Session):
         else runs in that pane -- then updates the title/status file and
         invokes callbacks, each isolated so one bad callback can't kill the
         watcher thread."""
-        pane = self.get_pane(pane_id)
-        if pane is not None:
-            if self._pane_mode(pane) == PANE_MODE_SHELL:
-                busy = self._shell_busy(pane, _SHELL_SETTLE)
-                if busy:
-                    # Not done: its shell started another child (now watched),
-                    # or is busy with none: look again soon.
-                    if busy is not True:
-                        self._ensure_watcher().watch(pane_id, busy)
-                    else:
-                        timer = threading.Timer(_SHELL_SETTLE, self._on_target_exit, (pane_id,))
-                        timer.daemon = True
-                        timer.start()
-                    return
-            self.exit_status(pane)  # captures + caches, if not already cached
-            self._refresh_pane_title(pane)
+        # One pane listing for all the lookups: with many panes ending at
+        # once (stop_all), the watcher thread works through them one by one.
+        with self._pane_snapshot():
+            pane = self.get_pane(pane_id)
+            if pane is not None:
+                if self._pane_mode(pane) == PANE_MODE_SHELL:
+                    busy = self._shell_busy(pane, _SHELL_SETTLE)
+                    if busy:
+                        # Not done: its shell started another child (now watched),
+                        # or is busy with none: look again soon.
+                        if busy is not True:
+                            self._ensure_watcher().watch(pane_id, busy)
+                        else:
+                            timer = threading.Timer(
+                                _SHELL_SETTLE, self._on_target_exit, (pane_id,)
+                            )
+                            timer.daemon = True
+                            timer.start()
+                        return
+                self.exit_status(pane)  # captures + caches, if not already cached
+                self._refresh_pane_title(pane)
 
-        with self._status_lock:
-            callbacks = list(self._exit_callbacks.get(pane_id, []))
-            self._ended.add(pane_id)
+            with self._status_lock:
+                callbacks = list(self._exit_callbacks.get(pane_id, []))
+                self._ended.add(pane_id)
 
-        status = self._build_pane_status(pane_id, pane)
+            status = self._build_pane_status(pane_id, pane)
         self._write_status_file()
 
         for cb in callbacks:
@@ -2195,9 +2299,9 @@ class TmuxSession(Session):
         return run.conn.send(cmd="signal", signal=int(sig))
 
     def stop_all(self, **stop_kwargs) -> Dict[str, bool]:
-        """Stop every running pane created via new_pane(), in parallel, each
-        with stop_pane()'s SIGINT -> SIGTERM -> SIGKILL escalation, so the
-        whole thing takes as long as the slowest pane.
+        """Stop every running pane created via new_pane(), all at once: SIGINT
+        to every pane, one shared wait, then SIGTERM to the survivors together,
+        then SIGKILL. The whole thing takes as long as the slowest pane.
 
         Killing the session instead (kill(), or tmux's own
         kill-session / closing the last window) only sends SIGHUP.
@@ -2205,26 +2309,16 @@ class TmuxSession(Session):
         :param stop_kwargs: for stop_pane(), e.g. sigint_timeout
         :return: {pane name: stopped}
         """
-        panes = [
-            p
-            for p in (self.get_pane(i) for i in list(self.pane_targets))
-            if p is not None and self.is_running(p)
-        ]
+        with self._pane_snapshot():
+            panes = [
+                p
+                for p in (self.get_pane(i) for i in list(self.pane_targets))
+                if p is not None and self.is_running(p)
+            ]
         results = {}
-
-        def stop(pane):
-            name = self.get_pane_name(pane) or pane.id
-            try:
-                results[name] = self.stop_pane(pane, **stop_kwargs)
-            except Exception:
-                logger.exception(f"stop_all: stopping {name} failed")
-                results[name] = False
-
-        threads = [threading.Thread(target=stop, args=(p,), daemon=True) for p in panes]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        by_id = self._stop_panes(panes, **stop_kwargs)
+        for pane in panes:
+            results[self._name_for_pane_id(pane.id) or pane.id] = by_id[pane.id]
         for name, stopped in results.items():
             status = self.exit_status(name) if stopped else "still running"
             logger.info(f"stop_all: {name}: {status}")
