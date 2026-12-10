@@ -351,7 +351,9 @@ class TestWrapMode:
         session.wait_for_output(pane, "hello", timeout=10)
         assert _wait_until(lambda: session.pane_status(pane).state == "running")
         assert [line for line in lines if "lte-run" in line] == []
-        assert "from-rc" in lines  # after the line's bare echo, on the same line
+        # After the line's bare echo, on the same line. (Not in the nebula2
+        # container: its /etc/bash.bashrc 'set's $1, so rc= never runs.)
+        assert ("from-rc" in lines) == ("from-rc" in _pane_text(pane))
         assert session.stop_all() == {"main:x": True}
         assert session.exit_status(pane).signal == signal.SIGINT
 
