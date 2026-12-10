@@ -48,7 +48,7 @@ selects it) and runs `lte-close --here` in it:
 |---|---|---|
 | 1 | lte-close | shell actions, `when="before"` |
 | 2 | the script, if `ctl.sock` answers | `{"cmd": "close"}`: sets `@lte_closing` `stopping`, Python `before` callbacks, `stop_all()`, `after` callbacks, `done`. lte-close prints status-file changes meanwhile |
-| 3 | lte-close | every other pane with something running: `send-keys C-c`, then SIGTERM, SIGKILL to its processes (`--timeouts`) |
+| 3 | lte-close | every other pane with something running: SIGHUP to idle interactive shells first, then `send-keys C-c`, SIGTERM, SIGKILL to its processes (`--timeouts`) |
 | 4 | lte-close | shell actions, `when="after"` |
 | 5 | lte-close | `kill-session` (after a 1.5 s pause to read the summary) |
 

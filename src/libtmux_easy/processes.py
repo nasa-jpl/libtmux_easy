@@ -1861,8 +1861,8 @@ class ProcessGroup:
     def _clean(status, run):
         """Whether a stopped process stopped cleanly: SIGINT (or nothing) was
         enough, and its exit code is one of the run's allowed_exit_codes.
-        Any end, with ANY_EXIT."""
-        if ANY_EXIT in run.allowed_exit_codes:
+        Any end, with ANY_EXIT; an idle shell hung up (SIGHUP, stop_pane())."""
+        if ANY_EXIT in run.allowed_exit_codes or status.stopped == "SIGHUP":
             return True
         if status.stopped not in (None, "SIGINT"):
             return False

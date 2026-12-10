@@ -4,14 +4,18 @@ subprocesses and tmux sessions."""
 import os
 import subprocess
 
+import pytest
+
 from helpers import wait_until
 from lte_run.proc import (
     cmdline,
     descendant_tree,
     get_child_pids,
     get_session_pids,
+    idle_shell,
     pane_child_processes,
 )
+from lte_run.proc import _interactive
 
 
 def test_get_child_pids():
@@ -94,3 +98,33 @@ def test_pane_and_session_pids(session):
     for p in pane_child_processes(busy):
         p.terminate()
     assert wait_until(lambda: get_session_pids(session) == {})
+
+
+@pytest.mark.parametrize(
+    "args, interactive",
+    [
+        ("", True),
+        ("-l", True),
+        ("--norc -i", True),
+        ("--rcfile x.bash -i -s -- ~/.bashrc", True),
+        ("-c x", False),
+        ("-ic x", False),
+        ("script.sh", False),
+        ("-i script.sh", False),
+    ],
+)
+def test_interactive_args(args, interactive):
+    assert _interactive(args.split()) is interactive
+
+
+def test_idle_shell(session):
+    """A shell at its prompt, below the pane's own, is idle; running a
+    command, it is not. The pane's own shell never is."""
+    pid = int(session.new_pane("p", "true").pane_pid)
+    assert wait_until(lambda: not session.is_running("main:p"))
+    assert idle_shell(pid) is None
+    pane = session.new_pane("q", "bash --norc")
+    pid = int(pane.pane_pid)
+    assert wait_until(lambda: idle_shell(pid) in get_child_pids(pid))
+    session.send_keys("sleep 30", target_pane=pane)
+    assert wait_until(lambda: idle_shell(pid) is None)

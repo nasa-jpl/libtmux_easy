@@ -69,7 +69,7 @@ from .output import (
     plain_lines,
     typed_echo,
 )
-from lte_run.proc import pane_child_processes, pane_process, proc_alive, proc_stat
+from lte_run.proc import idle_shell, pane_child_processes, pane_process, proc_alive, proc_stat
 from .status import ExitStatus, PaneStatus
 from .watcher import _PaneWatcher, _WrapRun
 from lte_run.wrap import (
@@ -1888,7 +1888,8 @@ class TmuxSession(Session):
             for pane in pending:
                 self._stopped_by[pane.id] = sig
             if sig == "SIGINT":
-                self._send_ctrl_c(pending)
+                hung_up = self._hang_up_idle_shells(pending)
+                self._send_ctrl_c([p for p in pending if p.id not in hung_up])
             else:
                 for pane in pending:
                     try:
@@ -1917,6 +1918,25 @@ class TmuxSession(Session):
         except Exception:
             logger.exception("Capturing exit statuses failed")
         return results
+
+    def _hang_up_idle_shells(self, panes):
+        """SIGHUP, as closing a terminal does, to each pane's interactive
+        shell at its prompt (a blank 'bash' pane): it ignores SIGINT and
+        SIGTERM, and would wait out both. Through its lte-run, if any, so
+        that doesn't restart it. Returns the ids of the panes hung up."""
+        hung_up = set()
+        for pane in panes:
+            try:
+                shell = idle_shell(int(pane.pane_pid))
+                if shell is None:
+                    continue
+                if not self._wrap_signal(pane, signal.SIGHUP):
+                    os.kill(shell, signal.SIGHUP)
+            except (OSError, ValueError, TypeError):
+                continue
+            self._stopped_by[pane.id] = "SIGHUP"
+            hung_up.add(pane.id)
+        return hung_up
 
     def _send_ctrl_c(self, panes):
         """SIGINT to each pane: its lte-run if it has one, else a typed Ctrl-C.

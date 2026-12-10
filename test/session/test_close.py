@@ -3,6 +3,7 @@
 
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -54,6 +55,27 @@ def test_stops_every_pane_then_kills(plain):
     assert "(sleep): stopped by SIGINT" in text
     assert "(sleep): stopped by SIGTERM" in text
     assert not _alive("lte-test-close")
+
+
+def test_idle_shell_is_hung_up(session):
+    """An idle interactive shell gets SIGHUP and is gone at once, under a
+    5 s SIGINT timeout; one running a command escalates as before."""
+    session.new_pane("idle", "bash", mode=PANE_MODE_WRAP)
+    session.new_pane("quick", "sleep 60", mode=PANE_MODE_WRAP)
+    session.new_pane("stubborn", "bash -c 'trap \"\" INT; sleep 60'", mode=PANE_MODE_WRAP)
+    lines = []
+    closer = close.Closer(session.id, timeouts=(1.0, 5.0, 2.0), out=lines.append)
+    _wait_until(lambda: len(closer._panes()) == 3)
+
+    start = time.monotonic()
+    closer.stop_panes()
+
+    assert time.monotonic() - start < 4.0
+    text = "\n".join(lines)
+    assert "main.0 (lte-run): stopped by SIGHUP" in text
+    assert "main.1 (lte-run): stopped by SIGINT" in text
+    assert "main.2 (lte-run): stopped by SIGTERM" in text
+    assert text.index("SIGINT to") > text.index("stopped by SIGHUP")
 
 
 def test_actions_run_before_and_after(plain, tmp_path):

@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from lte_run import wrap
-from lte_run.proc import alive, comm, pane_pids
+from lte_run.proc import alive, comm, idle_shell, pane_pids
 from .tmuxcmd import option, tmux as _tmux
 from .lte_dash.control import Control, describe, read_status
 from .lte_dash.options import (
@@ -227,39 +227,50 @@ class Closer:
     def stop_panes(self):
         """Stop what still runs in the session's panes: Ctrl-C each (as a
         person would), then SIGTERM, then SIGKILL its processes, each step
-        after its timeout. Prints what stopped at which step."""
-        running = {}
+        after its timeout. A shell idle at its prompt ignores the first two:
+        it gets SIGHUP first, as closing a terminal does. Prints what stopped
+        at which step."""
+        running, idle = {}, []
         for pane_id, (pid, label) in self._panes().items():
             pids = pane_pids(pid)
             if pids:
                 running[pane_id] = (f"{label} ({comm(pids[0]) or pids[0]})", pids)
+                if idle_shell(pid) is not None:
+                    idle.append(pane_id)
         if not running:
             self.out("Nothing left running in the panes.")
             return
         self.out(f"Stopping {len(running)} pane(s):")
+        if idle:
+            self._step(running, idle, "SIGHUP", self.timeouts[2])
         for step, timeout in zip(("SIGINT", "SIGTERM", "SIGKILL"), self.timeouts):
             if not running:
                 break
-            for pane_id, (label, pids) in running.items():
-                if step == "SIGINT":
-                    # A typed Ctrl-C: the foreground job, as the user would.
-                    self.run("send-keys", "-t", pane_id, "C-c")
-                else:
-                    for pid in pids:
-                        try:
-                            os.kill(pid, getattr(signal, step))
-                        except (ProcessLookupError, PermissionError):
-                            pass
-            self.out(f"  {step} to {', '.join(l for l, _ in running.values())}")
-            deadline = time.monotonic() + timeout
-            while running and time.monotonic() < deadline:
-                for pane_id, (label, pids) in list(running.items()):
-                    if not any(alive(p) for p in pids):
-                        self.out(f"  {label}: stopped by {step}")
-                        del running[pane_id]
-                time.sleep(0.1)
+            self._step(running, list(running), step, timeout)
         for label, _ in running.values():
             self.out(f"  {label}: still running")
+
+    def _step(self, running, pane_ids, step, timeout):
+        """Signal the panes 'pane_ids' of 'running' ({pane id: (label,
+        pids)}), then drop each from it as it stops, for up to 'timeout' s."""
+        for pane_id in pane_ids:
+            if step == "SIGINT":
+                # A typed Ctrl-C: the foreground job, as the user would.
+                self.run("send-keys", "-t", pane_id, "C-c")
+                continue
+            for pid in running[pane_id][1]:
+                try:
+                    os.kill(pid, getattr(signal, step))
+                except (ProcessLookupError, PermissionError):
+                    pass
+        self.out(f"  {step} to {', '.join(running[p][0] for p in pane_ids)}")
+        deadline = time.monotonic() + timeout
+        while running.keys() & set(pane_ids) and time.monotonic() < deadline:
+            for pane_id, (label, pids) in list(running.items()):
+                if not any(alive(p) for p in pids):
+                    self.out(f"  {label}: stopped by {step}")
+                    del running[pane_id]
+            time.sleep(0.1)
 
 
 # ---------- the window ----------

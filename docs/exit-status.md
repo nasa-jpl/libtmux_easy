@@ -83,6 +83,13 @@ stopping at the first that works:
 | SIGINT | `send-keys C-c`: the foreground group, like a typed Ctrl-C | same | `lte-run` signals the target group |
 | SIGTERM, SIGKILL | the shell's descendants (the shell must survive) | descendants plus the pane process | `lte-run` signals the target group; else the recorded targets, never the wrapper |
 
+An interactive shell idle at its prompt (a blank `bash` pane) ignores SIGINT
+and SIGTERM: it gets SIGHUP instead, at once, as closing a terminal does
+(`stopped` is `SIGHUP`). Idle: the pane's foreground group is a shell below
+the pane process that leads its group, has no children, and runs no script
+or `-c` (`lte_run.proc.idle_shell()`). A shell running a command escalates
+as usual. lte-close does the same.
+
 Escalating past SIGINT means no graceful cleanup: `PaneStatus.stopped` records
 the last signal sent. `stop_all()` stops every running pane at once: SIGINT to all, then SIGTERM and SIGKILL to the survivors together.
 `respawn_pane()` reruns in place, in any mode. Closing a whole session, and

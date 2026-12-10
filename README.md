@@ -153,7 +153,7 @@ reruns typed by hand).
 | `copy_environment(env=None)` | `env` (default `os.environ`) for every later pane |
 | `is_running(pane)`, `exit_status(pane)`, `pane_status(pane)`, `status()`, `print_status()` | state: `ExitStatus` (`.code`, `.signal`, `.ok`), `PaneStatus` (`.state`: starting / running / stopped / ok / failed / unknown) |
 | `watch_pane(pane, on_exit)`, `wait_for_exit(pane, timeout)` | exit events |
-| `stop_pane(pane)`, `stop_all()` | SIGINT, then SIGTERM, then SIGKILL; `stop_all()` signals every pane at once and waits once: as long as the slowest pane |
+| `stop_pane(pane)`, `stop_all()` | SIGINT, then SIGTERM, then SIGKILL; `stop_all()` signals every pane at once and waits once: as long as the slowest pane. A shell idle at its prompt gets SIGHUP at once |
 | `respawn_pane(pane, cmd=None)` | rerun in place, any mode |
 | `capture(target, path)`, `search_output(target, pattern)`, `output_text(pane)`, `output_mark(target)` | output to files; grep them |
 | `watch_output(target, pattern, cb)`, `wait_for_output(target, pattern, timeout)`, `expect(target, pattern)` | output events |

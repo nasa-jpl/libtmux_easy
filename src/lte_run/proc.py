@@ -147,6 +147,48 @@ def pane_pids(pane_pid: int) -> List[int]:
     return found if comm(pane_pid) in SHELLS else [pane_pid] + found
 
 
+def idle_shell(pane_pid: int) -> Optional[int]:
+    """The interactive shell a pane runs, if it waits at its prompt: what has
+    the terminal (the foreground group) is a shell below the pane's own
+    process, leading its group, with no children, and not running a script
+    or '-c'. It ignores SIGINT and SIGTERM; a hangup ends it.
+
+    :param pane_pid: the pane's own process
+    :return: the shell's pid; None if there is none
+    """
+    try:
+        with open(f"/proc/{pane_pid}/stat") as f:
+            tpgid = int(f.read().rsplit(")", 1)[1].split()[5])
+    except (OSError, ValueError, IndexError):
+        return None
+    if comm(tpgid) not in SHELLS:
+        return None
+    table = proc_table()
+    if tpgid not in descendants(pane_pid, table):
+        return None
+    if table[tpgid][2] != tpgid or any(ppid == tpgid for _, ppid, _ in table.values()):
+        return None
+    return tpgid if _interactive(cmdline(tpgid).split()[1:]) else None
+
+
+def _interactive(args: List[str]) -> bool:
+    """Whether a shell's arguments leave it reading commands from its
+    terminal: no '-c', and no script unless '-s'. A cmdline has no quoting:
+    good enough for a shell typed or started as 'bash'."""
+    flags, value = "", False
+    for i, arg in enumerate(args):
+        if value:
+            value = False
+        elif arg in ("--rcfile", "--init-file", "-o", "+o", "-O", "+O"):
+            value = True
+        elif arg == "--" or arg[:1] not in ("-", "+"):
+            script = arg != "--" or i + 1 < len(args)
+            return "c" not in flags and ("s" in flags or not script)
+        elif arg[1:2] != "-":
+            flags += arg[1:]
+    return "c" not in flags
+
+
 # ---------- psutil ----------
 
 

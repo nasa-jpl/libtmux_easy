@@ -550,6 +550,31 @@ class TestStopping:
         assert {session.pane_status(p).stopped for p in killed} == {"SIGKILL"}
         assert all(session.exit_status(p).signal == 9 for p in killed)
 
+    def test_idle_shells_are_hung_up(self, session):
+        """An interactive shell at its prompt ignores SIGINT and SIGTERM: it
+        gets SIGHUP at once. A shell running a command, and 'bash -c', still
+        escalate."""
+        idle = session.new_pane("idle", "bash", mode=PANE_MODE_WRAP)
+        typed = session.new_pane("typed", "bash")  # shell mode: a bash in the pane's shell
+        busy = session.new_pane("busy", "bash", mode=PANE_MODE_WRAP)
+        session.send_keys("sleep 60", target_pane=busy)
+        script = session.new_pane(
+            "script", "bash -c 'trap \"\" INT; sleep 60'", mode=PANE_MODE_WRAP
+        )
+        time.sleep(1.0)
+
+        start = time.monotonic()
+        assert session.stop_pane(idle, sigint_timeout=5.0, sigterm_timeout=5.0) is True
+        assert time.monotonic() - start < 2.0
+        assert session.pane_status(idle).stopped == "SIGHUP"
+        assert session.exit_status(idle).signal == signal.SIGHUP
+
+        results = session.stop_all(sigint_timeout=1.0, sigterm_timeout=1.0, sigkill_timeout=3.0)
+        assert results == {"main:typed": True, "main:busy": True, "main:script": True}
+        assert session.pane_status(typed).stopped == "SIGHUP"
+        assert session.pane_status(busy).stopped in ("SIGTERM", "SIGKILL")
+        assert session.pane_status(script).stopped == "SIGTERM"
+
     def test_stop_all_nothing_running(self, session):
         """Panes already ended are left alone; no panes is an empty result."""
         assert session.stop_all() == {}
