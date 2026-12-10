@@ -113,6 +113,9 @@ so all rc files run at once. `lte-run` reports the pid, so nothing is lost.
   all (returns the names still starting). `stop_pane()` waits for it first.
 - The typed line shows twice (once above the rc output). An rc file that
   reads stdin swallows it.
+- `enter=False` too: the line is typed early and left at the prompt,
+  unsubmitted. Pending, not `starting`: `wait_started()` and `stop_all()`
+  skip it until someone presses Enter, then `started` tracks the run.
 - Shell and exec panes ignore it: shell mode needs the shell up to find the
   command's pid.
 

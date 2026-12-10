@@ -325,6 +325,36 @@ class TestWrapMode:
         assert _wait_until(lambda: "hello" in lines)
         assert [line for line in lines if "lte-run" in line] == []
 
+    def test_wait_start_false_enter_false(self, make_session, tmp_path):
+        """Typed early without Enter: new_pane() doesn't wait for a slow rc
+        file, the line waits at the prompt unsubmitted, and the pane is
+        pending (not starting) until a user's Enter runs it."""
+        rc = tmp_path / "rc"
+        rc.write_text("sleep 1\necho from-rc\n")
+        session = make_session(mode=PANE_MODE_WRAP, rc=str(rc), wait_start=False)
+        lines = []
+
+        start = time.monotonic()
+        pane = session.new_pane(
+            "x", "echo hello; sleep 60", enter=False, on_output={"": lambda m: lines.append(m.line)}
+        )
+        assert time.monotonic() - start < 0.5
+        assert session.wait_started(timeout=0) == []
+        assert not session.is_running(pane)
+        assert _wait_until(lambda: "$ lte-run" in _pane_text(pane), timeout=10)
+        time.sleep(0.5)  # nothing submits it
+        assert "hello" not in _pane_text(pane).replace("echo hello", "")
+        assert session.pane_status(pane).target_pids == ()
+        assert session.stop_all() == {}
+
+        session.send_keys("", target_pane=pane)
+        session.wait_for_output(pane, "hello", timeout=10)
+        assert _wait_until(lambda: session.pane_status(pane).state == "running")
+        assert [line for line in lines if "lte-run" in line] == []
+        assert "from-rc" in lines  # after the line's bare echo, on the same line
+        assert session.stop_all() == {"main:x": True}
+        assert session.exit_status(pane).signal == signal.SIGINT
+
     def test_wait_started_reports_late_panes(self, make_session, tmp_path, caplog):
         rc = tmp_path / "rc"
         rc.write_text("exec sleep 60\n")  # never reads what is typed

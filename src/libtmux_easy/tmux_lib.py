@@ -973,7 +973,8 @@ class TmuxSession(Session):
             panes run at the same time. Until lte-run reports, the pane's
             status is 'starting'; wait_started() waits for that. The typed
             line shows twice (once above the rc file's output), and an rc file
-            that reads stdin takes it.
+            that reads stdin takes it. With enter=False the line is typed
+            early too, left at the prompt: pending, not starting.
         :param restart: wrap mode: lte-run reruns the command when it fails
             (exit not 0, or a signal), up to this many times; -1: no limit.
             Not after a stop. on_exit fires once, for the last run; each
@@ -1112,8 +1113,9 @@ class TmuxSession(Session):
         if _restart is not None:
             self._restart[pane.id] = _restart
         # lte-run reports the command's pid itself: nothing to wait for. The
-        # shell runs what is typed once its rc file is done.
-        early = mode == PANE_MODE_WRAP and enter and not wait_start
+        # shell runs what is typed once its rc file is done; without Enter,
+        # readline shows it at the prompt, unsubmitted.
+        early = mode == PANE_MODE_WRAP and not wait_start
         if not early:
             self._wait_shell_ready(pane)
         if mode == PANE_MODE_WRAP:
@@ -1121,7 +1123,8 @@ class TmuxSession(Session):
                 # Before typing: 'started' can come at any time after.
                 with self._status_lock:
                     self._wrap_pending.add(pane.id)
-                    self._wrap_starting.add(pane.id)
+                    if enter:
+                        self._wrap_starting.add(pane.id)
                     self.pane_targets[pane.id] = ()
             # Typed early, a line echoes twice: as it is typed, then at the prompt.
             self._send_wrapped(pane, cmd, enter, 2 if early else 1, before)

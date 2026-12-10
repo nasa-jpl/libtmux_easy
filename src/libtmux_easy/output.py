@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 QUIET = 0.15  # a partial line (a prompt, no LF yet) is matched once quiet this long
 MAX_LINE = 65536  # a longer line is matched and flushed in pieces
 ECHO_TTL = 10.0  # a typed command's echo is expected within this
+_ECHO = object()  # (_ECHO, line) in Source.fired: the partial line was an echo
 POLL = 0.1  # a watched file is read at most this often (and polled this often without inotify)
 REFRESH = 1.0  # pane -> file re-read from tmux this often while watched: a safety net
 READ_MAX = 1 << 20  # bytes read per file per poll: one flood doesn't starve the rest
@@ -85,6 +86,11 @@ def file_size(path: str) -> int:
         return os.stat(path).st_size
     except OSError:
         return 0
+
+
+def _echoed(fired):
+    """The partial line, if a Source.fired marks it as an echo; else ''."""
+    return next((f[1] for f in fired if isinstance(f, tuple)), "")
 
 
 def typed_echo(line: str, typed: Iterable[str]) -> bool:
@@ -619,7 +625,7 @@ class OutputReader(threading.Thread):
             offsets.append(pos)
             pos += len(raw) + 1
         text = None
-        if len(raws) >= BATCH and not self._echo.get(src.pane_id):
+        if len(raws) >= BATCH and not self._echo.get(src.pane_id) and not _echoed(fired):
             text = plain_text(b"\n".join(raws)).decode("utf-8", "replace")
             lines = text.split("\n")
             if len(lines) != len(raws):  # an escape spanned lines: go line by line
@@ -693,8 +699,15 @@ class OutputReader(threading.Thread):
         line = plain_line(raw).decode("utf-8", "replace")
         if self._skip(line):
             return set()
-        echo = self._is_echo(src.pane_id, line, raw)
-        matched = set()
+        # The partial line was an echo (typed without Enter): what the line
+        # adds to it (an rc file's output) is the output, if anything.
+        echoed = _echoed(skip)
+        if echoed and line.startswith(echoed):
+            line = line[len(echoed) :]
+            echo = not line.strip()
+        else:
+            echo = self._is_echo(src.pane_id, line, raw)
+        matched = {(_ECHO, line)} if echo else set()
         for w in watches:
             if w in skip or (echo and w.skip_echo):
                 continue
